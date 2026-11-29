@@ -1106,10 +1106,13 @@ impl RendezvousMediator {
         // whether to fall back.
         let relay_v4 = relay || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
         let punch_udp = !relay_v4 && ph.udp_port > 0;
-        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+        // TCP punch is raced with WebRTC, not gated by it: when the controller sends a
+        // WebRTC offer the peer used to answer and return without a TCP listener, so the
+        // controller's TCP attempt met nothing and direct failed even on a LAN (2026-11-29).
+        let punch_tcp = !relay_v4 && ph.udp_port <= 0;
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
-        let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
+        let mut slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
         if punch_v6 {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
@@ -1164,8 +1167,7 @@ impl RendezvousMediator {
         if !ph.webrtc_sdp_offer.is_empty() {
             // Return the answer over its own short-lived TCP connection rather than the mediator
             // channel: that channel is UDP by default, and hbbs applies UDP-punch semantics
-            // (source-address observation) to a PunchHoleSent that arrives on it. No TCP punch
-            // is made — the controller keeps its request socket for trickled ICE.
+            // (source-address observation) to a PunchHoleSent that arrives on it.
             let mut msg_out = Message::new();
             msg_out.set_punch_hole_sent(msg_punch);
             let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
@@ -1187,6 +1189,23 @@ impl RendezvousMediator {
                 );
             }
             socket.send(&msg_out).await?;
+            // The WebRTC answer is out, but do not return: also start a TCP punch listener
+            // so the controller's TCP attempt has something to connect to when WebRTC does
+            // not form a direct pair. The answer already went out above, so no second
+            // PunchHoleSent is sent here.
+            let local_addr = socket.local_addr();
+            allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
+            drop(socket);
+            if let Some(slot) = slot_tcp.take() {
+                punch_tcp_until_connected(server, peer_addr, local_addr, meta, slot).await;
+            } else {
+                hbb_common::throttled_log!(
+                    PUNCH_LOG_INTERVAL,
+                    warn,
+                    "declined a TCP punch: {} TCP punches already in flight",
+                    TCP_PUNCHES.max
+                );
+            }
             return Ok(());
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
